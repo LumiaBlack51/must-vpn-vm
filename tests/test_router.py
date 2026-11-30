@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import Mock, MagicMock, patch
+from urllib.request import ProxyHandler, build_opener
 
 import app
 import desktop_proxy
@@ -17,6 +18,46 @@ import routing
 
 
 class RouterSettingsTests(unittest.TestCase):
+    def test_port_excluded_by_windows_uses_os_assigned_port_only_for_default(self):
+        excluded = PermissionError('Port excluded by Windows')
+        excluded.winerror = 10013
+        bind = Mock(side_effect=[excluded, None, excluded])
+        routing.bind_loopback(bind, 1188, fallback=True)
+        self.assertEqual([call.args[0] for call in bind.call_args_list],
+                         [('127.0.0.1', 1188), ('127.0.0.1', 0)])
+        with self.assertRaises(PermissionError):
+            routing.bind_loopback(bind, 1188, fallback=False)
+
+    def test_occupied_proxy_ports_publish_pac_for_actual_socks_listener(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, 'STATE', Path(tmp)), \
+             socket.socket() as socks, socket.socket() as pac:
+            for listener in (socks, pac):
+                listener.bind(('127.0.0.1', 0))
+                listener.listen()
+            with patch.object(router_app, 'PROXY_PORT', socks.getsockname()[1]), \
+                 patch.object(router_app, 'PAC_PORT', pac.getsockname()[1]), \
+                 patch.object(router_app, 'print', create=True), \
+                 router_app.proxy_frontend(routing.Policy()) as endpoints:
+                self.assertNotEqual(endpoints['pac_port'], pac.getsockname()[1])
+                opener = build_opener(ProxyHandler({}))
+                with opener.open(f'http://127.0.0.1:{endpoints["pac_port"]}/proxy.pac', timeout=3) as response:
+                    script = response.read().decode()
+                actual_port = int(script.split('SOCKS5 127.0.0.1:')[1].split('"')[0])
+                self.assertNotEqual(actual_port, socks.getsockname()[1])
+                with socket.create_connection(('127.0.0.1', actual_port), timeout=3) as client:
+                    client.sendall(b'\x05\x01\x00')
+                    self.assertEqual(routing.exact(client, 2), b'\x05\x00')
+
+    def test_refresh_uses_only_the_configured_physical_adapter(self):
+        wlan = {'name': 'WLAN', 'ip': '192.0.2.2'}
+        ethernet = {'name': 'Ethernet', 'ip': '192.0.2.3'}
+        with patch.object(app, 'adapters', return_value=[wlan, ethernet]) as adapters:
+            self.assertEqual(app.validate_adapter('WLAN', '192.0.2.1', refresh=True), '192.0.2.2')
+            adapters.return_value.append({'name': 'WLAN', 'ip': '192.0.2.4'})
+            self.assertEqual(app.validate_adapter('WLAN', '192.0.2.2', refresh=True), '192.0.2.2')
+            with self.assertRaises(ValueError): app.validate_adapter('WLAN', '192.0.2.1', refresh=True)
+            with self.assertRaises(ValueError): app.validate_adapter('Other', '192.0.2.3', refresh=True)
+
     def test_modes_and_domain_boundaries(self):
         data = {'aisc_hosts': ['aisc.must.edu.mo'], 'aisc_networks': ['10.100.16.8/32']}
         ssh = routing.Policy({**data, 'traffic_mode': 'ssh'})

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -133,7 +134,7 @@ def lease_held(state):
     return False
 
 
-def server_endpoint(state):
+def server_status(state):
     """No network probes when the server is stopped, stale, or unauthenticated."""
     if not lease_held(state): return None
     try:
@@ -141,9 +142,14 @@ def server_endpoint(state):
         age = time.time() - status['updated']
         if status['ready'] is True and 0 <= age <= HEARTBEAT_TTL and status['host'] == '127.0.0.1':
             port = status['port']
-            if isinstance(port, int) and 1 <= port <= 65535: return status['host'], port
+            if type(port) is int and 1 <= port <= 65535: return status
     except (OSError, ValueError, KeyError, TypeError): pass
     return None
+
+
+def server_endpoint(state):
+    status = server_status(state)
+    if status is not None: return status['host'], status['port']
 
 
 def exact(sock, count):
@@ -294,15 +300,26 @@ def socks_client(client, connect, stop=None):
         client.close()
 
 
+def bind_loopback(bind, port, fallback):
+    try:
+        return bind(('127.0.0.1', port))
+    except OSError as error:
+        # Winsock can report an excluded port as WSAEACCES instead of WSAEADDRINUSE.
+        unavailable = error.errno == errno.EADDRINUSE or getattr(error, 'winerror', None) in (10013, 10048)
+        if not (port and fallback and unavailable): raise
+    return bind(('127.0.0.1', 0))
+
+
 @contextmanager
-def socks_listener(port, connect):
+def socks_listener(port, connect, *, fallback=False):
     stop = threading.Event()
     clients = set()
     mutex = threading.Lock()
     slots = threading.BoundedSemaphore(128)
     listener = socket.socket()
     try:
-        listener.bind(('127.0.0.1', port)); listener.listen(32); listener.settimeout(0.5)
+        bind_loopback(listener.bind, port, fallback)
+        listener.listen(32); listener.settimeout(0.5)
     except BaseException:
         listener.close(); raise
 
@@ -362,7 +379,7 @@ def pac_script(policy, port):
 
 
 @contextmanager
-def pac_server(port, policy, socks_port, state):
+def pac_server(port, policy, socks_port, state, *, fallback=False):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path.partition('?')[0] == '/proxy.pac':
@@ -381,7 +398,11 @@ def pac_server(port, policy, socks_port, state):
         def setup(self):
             super().setup(); self.connection.settimeout(5)
 
-    http = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    class PACServer(ThreadingHTTPServer):
+        allow_reuse_address = os.name != 'nt'
+        allow_reuse_port = False
+
+    http = bind_loopback(lambda address: PACServer(address, Handler), port, fallback)
     thread = threading.Thread(target=http.serve_forever, kwargs={'poll_interval': 0.2}, daemon=True)
     thread.start()
     try: yield http.server_address[1]

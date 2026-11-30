@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import io
 import ipaddress
@@ -105,9 +105,11 @@ def adapters():
         for i in a.get('addr_info', []) if i['scope'] == 'global']
 
 
-def validate_adapter(name, ip):
-    if not any(a['name'] == name and a['ip'] == ip for a in adapters()):
-        raise ValueError('Select an UP physical adapter and its current IPv4 address (see adapters).')
+def validate_adapter(name, ip, *, refresh=False):
+    sources = {a['ip'] for a in adapters() if a['name'] == name}
+    if ip in sources: return ip
+    if refresh and len(sources) == 1: return sources.pop()
+    raise ValueError('Select an UP physical adapter and its current IPv4 address (see adapters).')
 
 
 def new_key(path):
@@ -230,14 +232,10 @@ def vm_running():
     return False
 
 
-def run_vm(_):
+def run_vm(args):
     cfg = config()
-    if LINKED_VM_STATE is not None:
-        # A new network may give the same physical adapter a different IPv4.
-        addresses = {a['ip'] for a in adapters() if a['name'] == cfg['interface']}
-        if cfg['source'] not in addresses and len(addresses) == 1:
-            cfg['source'] = addresses.pop()
-    validate_adapter(cfg['interface'], cfg['source'])
+    refresh = LINKED_VM_STATE is not None or getattr(args, 'refresh_uplink', False)
+    cfg['source'] = validate_adapter(cfg['interface'], cfg['source'], refresh=refresh)
     protect_state()
     lockfile = lock_vm()
     gateway = ROOT / ('must-gateway.exe' if os.name == 'nt' else 'must-gateway')
@@ -547,10 +545,34 @@ def service_wait(seconds, event):
     elif event.wait(seconds): raise ServiceStopped()
 
 
+def wait_for_vpn(is_ready, stop_event, launcher=None):
+    if is_ready(): return
+    print('等待已保存的登录状态...', flush=True)
+    for _ in range(5):
+        service_wait(3, stop_event)
+        if is_ready(): return
+    print('需要学校扫码认证；正在打开隔离登录浏览器...', flush=True)
+    browser = start_helper('browser', 'terminal-browser.log', '--port', '0')
+    try:
+        deadline = time.monotonic() + 600
+        while not is_ready():
+            check_stop(stop_event)
+            if browser.poll() is not None:
+                raise ValueError(f'Login browser bridge stopped; see {STATE / "terminal-browser.log"}.')
+            if launcher is not None and launcher.poll() is not None:
+                raise ValueError('VM stopped while waiting for VPN authentication.')
+            if time.monotonic() >= deadline:
+                raise ValueError('VPN was not ready after 10 minutes. Complete login in the isolated browser and retry.')
+            service_wait(3, stop_event)
+    finally:
+        stop_helper(browser)
+        close_isolated_browser()
+
+
 @contextmanager
 def ready_vm(probe, need_ssh=False, stop_event=None):
     """Keep an explicitly requested VM alive, and close only one we started."""
-    launcher = browser = None
+    launcher = None
     try:
         check_stop(stop_event)
         if not vm_running():
@@ -570,34 +592,10 @@ def ready_vm(probe, need_ssh=False, stop_event=None):
             print('正在启动学校 VPN...', flush=True)
             check_stop(stop_event)
             if exec_guest('sudo must-vpn start') != 0: raise ValueError('Guest VPN service failed to start.')
-        if not vpn_ready(probe):
-            print('等待已保存的登录状态...', flush=True)
-            for _ in range(5):
-                service_wait(3, stop_event)
-                if vpn_ready(probe): break
-        if not vpn_ready(probe):
-            print('需要学校扫码认证；正在打开隔离登录浏览器...', flush=True)
-            # This browser has its own proxy configuration, so it need not use
-            # the fixed port reserved for manually configured applications.
-            browser = start_helper('browser', 'terminal-browser.log', '--port', '0')
-        deadline = time.monotonic() + 600
-        while not vpn_ready(probe):
-            check_stop(stop_event)
-            if browser is not None and browser.poll() is not None:
-                raise ValueError(f'Login browser bridge stopped; see {STATE / "terminal-browser.log"}.')
-            if launcher is not None and launcher.poll() is not None:
-                raise ValueError('VM stopped while waiting for VPN authentication.')
-            if time.monotonic() >= deadline:
-                raise ValueError('VPN was not ready after 10 minutes. Complete login in the isolated browser and retry.')
-            service_wait(3, stop_event)
+        wait_for_vpn(lambda: vpn_ready(probe), stop_event, launcher)
         check_stop(stop_event)
-        stop_helper(browser)
-        if browser is not None: close_isolated_browser()
-        browser = None
         yield
     finally:
-        stop_helper(browser)
-        if browser is not None: close_isolated_browser()
         if launcher is not None and launcher.poll() is None:
             try:
                 exec_guest('sudo systemctl poweroff --no-block')
@@ -608,7 +606,9 @@ def ready_vm(probe, need_ssh=False, stop_event=None):
 
 def vm_probe(args):
     print(f'VM state: "{vm_state()}"', flush=True)
-    cfg = config(); validate_adapter(cfg['interface'], cfg['source'])
+    cfg = config()
+    refresh = LINKED_VM_STATE is not None or getattr(args, 'refresh_uplink', False)
+    validate_adapter(cfg['interface'], cfg['source'], refresh=refresh)
     probe = args.probe or cfg.get('probe', '10.100.16.13')
     if ipaddress.ip_address(probe).version != 4: raise ValueError('VPN probe must be an IPv4 campus address.')
     return probe
@@ -632,6 +632,22 @@ def guest_route_ready(guest, probe):
     finally: out.channel.close()
 
 
+def reset_guest_vpn(guest, probe, stop_event):
+    check_stop(stop_event)
+    # Existing disks already have these two commands in the guest helper.
+    command = "timeout --kill-after=5s 75s sh -c 'sudo -n must-vpn stop && sudo -n must-vpn start' 2>&1"
+    _, out, _ = guest.exec_command(command, timeout=5)
+    try:
+        out.channel.settimeout(85)
+        out.read()
+        if out.channel.recv_exit_status() != 0:
+            raise ValueError('虚拟机内 VPN 服务重启失败。')
+    finally:
+        out.channel.close()
+    check_stop(stop_event)
+    wait_for_vpn(lambda: guest_route_ready(guest, probe), stop_event)
+
+
 def guest_vpn_connect(guest, policy, host, port):
     if not policy.vpn_allowed(host, port): raise OSError('Target is outside the configured school/AISC scope.')
     if ':' in host:
@@ -652,38 +668,75 @@ def guest_vpn_connect(guest, policy, host, port):
         raise OSError('Guest VPN connection failed.') from e
 
 
-def serve(args):
+def serve_guest(args, policy, probe, endpoints):
+    stop_event = getattr(args, 'stop_event', None)
+    reset_event = getattr(args, 'reset_event', None)
+    server_state = STATE / 'server.json'
+    guest = connect_guest()
+    ready = threading.Event()
+
+    def connect(host, port):
+        current = guest
+        if current is None or not ready.is_set() or (reset_event is not None and reset_event.is_set()):
+            raise OSError('VPN is not ready.')
+        return guest_vpn_connect(current, policy, host, port)
+
+    try:
+        with routing.socks_listener(args.port, connect, fallback=getattr(args, 'port_fallback', False)) as port:
+            print(f'VPN 服务器：127.0.0.1:{port}。保持此窗口运行；Ctrl+C 停止服务器。', flush=True)
+            if reset_event is not None: args.reset_status()
+            while True:
+                check_stop(stop_event)
+                resetting = reset_event is not None and reset_event.is_set()
+                reset_error = ''
+                if resetting:
+                    ready.clear()
+                    server_state.unlink(missing_ok=True)
+                    if guest is not None: guest.close()
+                    guest = None
+                    try:
+                        check_stop(stop_event)
+                        guest = connect_guest()
+                        reset_guest_vpn(guest, probe, stop_event)
+                    except (OSError, EOFError, ValueError, paramiko.SSHException) as error:
+                        reset_error = f'VPN 重置失败，可再次重试。{error}'
+                    check_stop(stop_event)
+
+                transport = guest.get_transport() if guest is not None else None
+                available = False
+                if transport is not None and transport.is_active():
+                    try: available = guest_route_ready(guest, probe)
+                    except (OSError, EOFError, ValueError, paramiko.SSHException): pass
+                elif reset_event is None:
+                    raise ValueError('VM SSH connection stopped; VPN server is offline.')
+                if reset_event is not None and not available and not vm_running():
+                    raise ValueError('虚拟机已退出，请重新启动 VPN。')
+
+                if available: ready.set()
+                else: ready.clear()
+                save(server_state, {**endpoints, 'host': '127.0.0.1', 'port': port,
+                    'ready': available, 'updated': time.time()})
+                if reset_event is None:
+                    service_wait(3, stop_event)
+                else:
+                    if resetting: args.reset_status(reset_error)
+                    reset_event.wait(3)
+    finally:
+        ready.clear()
+        server_state.unlink(missing_ok=True)
+        if guest is not None: guest.close()
+
+
+def serve(args, *, frontend=None):
     policy = routing.Policy.load(STATE)
     probe = vm_probe(args)
     protect_state()
     stop_event = getattr(args, 'stop_event', None)
     with routing.server_lease(STATE):
         (STATE / 'server.json').unlink(missing_ok=True)
-        try:
-            vm = ready_vm(probe) if stop_event is None else ready_vm(probe, stop_event=stop_event)
-            with vm, connect_guest() as guest:
-                ready = threading.Event()
-                def connect(host, port):
-                    if not ready.is_set(): raise OSError('VPN is not ready.')
-                    return guest_vpn_connect(guest, policy, host, port)
-                with routing.socks_listener(args.port, connect) as port:
-                    print(f'VPN 服务器：127.0.0.1:{port}。保持此窗口运行；Ctrl+C 停止服务器。', flush=True)
-                    try:
-                        while guest.get_transport().is_active():
-                            check_stop(stop_event)
-                            try: available = guest_route_ready(guest, probe)
-                            except (OSError, EOFError, ValueError, paramiko.SSHException): available = False
-                            if available: ready.set()
-                            else: ready.clear()
-                            save(STATE / 'server.json', {'host': '127.0.0.1', 'port': port,
-                                'ready': available, 'updated': time.time()})
-                            service_wait(3, stop_event)
-                        raise ValueError('VM SSH connection stopped; VPN server is offline.')
-                    finally:
-                        ready.clear()
-                        (STATE / 'server.json').unlink(missing_ok=True)
-        finally:
-            (STATE / 'server.json').unlink(missing_ok=True)
+        vm = ready_vm(probe) if stop_event is None else ready_vm(probe, stop_event=stop_event)
+        with (frontend(policy) if frontend else nullcontext({})) as endpoints, vm:
+            serve_guest(args, policy, probe, endpoints)
 
 
 def routing_config(args):
@@ -703,11 +756,14 @@ def routing_config(args):
     print('分流配置已保存。重启 serve / smart-proxy 后生效。')
 
 
-def smart_proxy(args):
+def smart_proxy(args, defaults=None):
     policy = routing.Policy.load(STATE)
     router = routing.Router(STATE, policy)
-    with routing.socks_listener(args.port, router.connect) as port, \
-         routing.pac_server(args.pac_port, policy, port, STATE) as pac_port:
+    preferred_port, preferred_pac = defaults or (1088, 8765)
+    port = preferred_port if args.port is None else args.port
+    pac_port = preferred_pac if args.pac_port is None else args.pac_port
+    with routing.socks_listener(port, router.connect, fallback=defaults is not None and args.port is None) as port, \
+         routing.pac_server(pac_port, policy, port, STATE, fallback=defaults is not None and args.pac_port is None) as pac_port:
         pac_url = f'http://127.0.0.1:{pac_port}/proxy.pac'
         print(f'本地分流 SOCKS5：127.0.0.1:{port}；浏览器 PAC：{pac_url}', flush=True)
         print('AISC 固定走 VPN；学校连接失败才回退。此入口不会启动虚拟机。', flush=True)
@@ -751,7 +807,7 @@ def ssh_config(_):
     print('    ProxyCommand ' + command.replace('%', '%%') + ' %h %p')
 
 
-def main():
+def main(*, refresh_uplink=False, proxy_defaults=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
     sub.add_parser('adapters')
@@ -778,13 +834,14 @@ def main():
     c.add_argument('--mode', choices=routing.TRAFFIC_MODES); c.add_argument('--domain', action='append')
     c.add_argument('--ssh-port', type=int, action='append')
     c=sub.add_parser('smart-proxy', help='Local selective proxy; never starts the VM')
-    c.add_argument('--port', type=int, default=1088); c.add_argument('--pac-port', type=int, default=8765)
+    c.add_argument('--port', type=int); c.add_argument('--pac-port', type=int)
     c.add_argument('--browser', action='store_true'); c.add_argument('--url', default='https://www.must.edu.mo/')
     c=sub.add_parser('ssh-connect', help='Binary stdio connector for OpenSSH ProxyCommand')
     c.add_argument('host'); c.add_argument('port', type=int)
     sub.add_parser('ssh-config', help='Print an SSH config snippet for selective routing')
     sub.add_parser('server-status', help='Read local VPN server readiness without starting or probing it')
     args = p.parse_args()
+    args.refresh_uplink = refresh_uplink
     if args.command == 'adapters': print(json.dumps(adapters(), indent=2, ensure_ascii=False))
     elif args.command == 'configure': configure(args)
     elif args.command == 'run': run_vm(args)
@@ -793,7 +850,7 @@ def main():
     elif args.command == 'terminal': return terminal(args)
     elif args.command == 'serve': serve(args)
     elif args.command == 'routing-config': routing_config(args)
-    elif args.command == 'smart-proxy': smart_proxy(args)
+    elif args.command == 'smart-proxy': smart_proxy(args, proxy_defaults)
     elif args.command == 'ssh-connect': ssh_connect(args)
     elif args.command == 'ssh-config': ssh_config(args)
     elif args.command == 'server-status':

@@ -22,6 +22,7 @@ class SettingsTests(unittest.TestCase):
         self.controller.status.return_value = {'phase':'stopped','managed':False,'ready':False}
         self.controller.start.return_value = {'phase':'starting','managed':True,'ready':False}
         self.controller.stop.return_value = {'phase':'stopping','managed':True,'ready':False}
+        self.controller.reset.return_value = {'phase':'resetting','managed':True,'ready':False}
         self.server = router_settings.make_server(self.state, app.ROOT/'router_settings.html',
             lambda policy: app.save(self.state/'routing.json',policy.data), self.controller)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True); self.thread.start()
@@ -45,6 +46,7 @@ class SettingsTests(unittest.TestCase):
     def test_page_and_config_work_without_vm(self):
         status, headers, body = self.request('')
         self.assertEqual(status,200); self.assertIn('连接设置',body.decode())
+        self.assertIn('重置 VPN',body.decode())
         self.assertIn("frame-ancestors 'none'",headers['Content-Security-Policy'])
         status, _, body = self.request()
         self.assertEqual(status,200); self.assertFalse(json.loads(body)['server_ready'])
@@ -80,18 +82,20 @@ class SettingsTests(unittest.TestCase):
 
     def test_close_requires_same_origin_and_stops_only_settings(self):
         status, _, _ = self.request('api/close','POST',{},self.write_headers())
-        self.assertEqual(status,200); self.assertTrue(self.server.stopping.is_set())
+        self.assertEqual(status,200); self.assertTrue(self.server.stopping.wait(1))
         self.assertFalse((self.state/'session.json').exists())
 
     def test_control_actions_require_same_origin_and_status_never_starts_vm(self):
         self.assertEqual(json.loads(self.request('api/status')[2])['phase'],'stopped')
         self.controller.start.assert_not_called()
-        for action in ['start','stop','restart']:
+        for action in ['start','stop','restart','reset']:
             self.assertEqual(self.request('api/'+action,'POST',{},headers={})[0],403)
         self.controller.start.assert_not_called(); self.controller.stop.assert_not_called()
-        for action in ['start','stop','restart']:
+        self.controller.reset.assert_not_called()
+        for action in ['start','stop','restart','reset']:
             self.assertEqual(self.request('api/'+action,'POST',{},self.write_headers())[0],200)
         self.controller.start.assert_called_once()
+        self.controller.reset.assert_called_once_with()
         self.assertEqual([call.args for call in self.controller.stop.call_args_list],[(False,),(True,)])
 
     def test_cannot_close_control_server_while_vpn_is_owned(self):

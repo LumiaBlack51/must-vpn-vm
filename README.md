@@ -1,9 +1,9 @@
 # MUST VPN VM — 开发预览版
 
-**[MUST VPN Router 0.3.4](ROUTER.md)** 支持宿主机的 `ssh aisc` 和 AISC 网页分流。
+**[MUST VPN Router 0.3.5](ROUTER.md)** 支持宿主机的 `ssh aisc` 和 AISC 网页分流。
 可复用已经配置的虚拟机，也可创建独立虚拟机。新 MSI/DEB 与原版并存。
 下文是原版 `must-vm` 的使用说明。
-桌面只保留 **MUST VPN Router** 一个入口，VPN 启停、实时状态与代理设置位于同一主界面。
+桌面只保留 **MUST VPN Router** 一个入口，VPN 启停、重置、实时状态和代理设置位于同一主界面。
 打开窗口不会自动启动虚拟机，关闭窗口后已启动的 VPN 继续在后台运行。
 
 把学校 aTrust 放进独立 QEMU 虚拟机，保留 Windows / Ubuntu 宿主机的 Clash。

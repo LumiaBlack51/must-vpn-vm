@@ -1,5 +1,6 @@
 """MUST VPN Router: independent installation, VM state, and native SSH integration."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ import desktop_proxy
 import local_ssh
 import routing
 
-VERSION = '0.3.4'
+VERSION = '0.3.5'
 DEFAULT_PORT = 1189
 PROXY_PORT = 1188
 PAC_PORT = 18765
@@ -90,9 +91,11 @@ def settings(arguments):
             app.save(app.STATE / 'routing.json', policy.data)
             if (app.STATE / 'ssh/targets.json').exists():
                 local_ssh.write_config(app.STATE, proxy_command())
+        def run_vpn(stop_event, reset_event, reset_status):
+            serve([], stop_event, reset_event=reset_event, reset_status=reset_status)
         return router_settings.run(app.STATE, app.RESOURCES / 'router_settings.html', save_policy,
                                    open_browser=arguments != ['--no-browser'],
-                                   controller=Controller(app.STATE, lambda event: serve([], event)),
+                                   controller=Controller(app.STATE, run_vpn),
                                    open_web=open_web)
     if arguments == ['--show']:
         print(json.dumps(routing.Policy.load(app.STATE).data, indent=2, ensure_ascii=False))
@@ -115,32 +118,45 @@ def ssh_proxy_command(name):
     return text.replace('%', '%%')
 
 
-def serve(arguments, stop_event=None):
+@contextmanager
+def proxy_frontend(policy):
+    router = routing.Router(app.STATE, policy)
+    with routing.socks_listener(PROXY_PORT, router.connect, fallback=True) as port, \
+         routing.pac_server(PAC_PORT, policy, port, app.STATE, fallback=True) as pac_port:
+        pac_url = f'http://127.0.0.1:{pac_port}/proxy.pac'
+        with desktop_proxy.use_pac(app.STATE, f'{pac_url}?{time.time_ns()}',
+                                   policy.web_enabled and policy.data['desktop_web']):
+            print(f'本地分流 SOCKS5：127.0.0.1:{port}；PAC：{pac_url}', flush=True)
+            yield {'pac_port': pac_port}
+
+
+def serve(arguments, stop_event=None, *, reset_event=None, reset_status=None):
     parser = argparse.ArgumentParser(prog='must-router serve')
-    parser.add_argument('--port', type=int, default=DEFAULT_PORT)
+    parser.add_argument('--port', type=int)
     parser.add_argument('--probe')
     options = parser.parse_args(arguments)
     options.stop_event = stop_event
-    app.protect_state()
-    policy = routing.Policy.load(app.STATE)
-    router = routing.Router(app.STATE, policy)
-    pac_url = f'http://127.0.0.1:{PAC_PORT}/proxy.pac?{time.time_ns()}'
-    with routing.socks_listener(PROXY_PORT, router.connect), \
-         routing.pac_server(PAC_PORT, policy, PROXY_PORT, app.STATE), \
-         desktop_proxy.use_pac(app.STATE, pac_url, policy.web_enabled and policy.data['desktop_web']):
-        print(f'本地分流 SOCKS5：127.0.0.1:{PROXY_PORT}；PAC：http://127.0.0.1:{PAC_PORT}/proxy.pac', flush=True)
-        app.serve(options)
+    options.reset_event = reset_event
+    options.reset_status = reset_status
+    options.refresh_uplink = True
+    options.port_fallback = options.port is None
+    if options.port_fallback: options.port = DEFAULT_PORT
+    app.serve(options, frontend=proxy_frontend)
     return 0
 
 
 def open_web():
+    status = routing.server_status(app.STATE)
+    pac_port = status.get('pac_port', PAC_PORT) if status else None
+    if type(pac_port) is not int or not 1 <= pac_port <= 65535:
+        raise ValueError('请先启动 Router VPN 并等待就绪。')
     browser = app.browser_path()
     if not browser:
         raise ValueError('请安装 Chromium、Edge、Chrome 或 Brave。')
     app.protect_state()
     app.close_isolated_browser('routed-browser-profile')
     subprocess.Popen([browser, f'--user-data-dir={app.STATE / "routed-browser-profile"}',
-        f'--proxy-pac-url=http://127.0.0.1:{PAC_PORT}/proxy.pac', '--disable-quic',
+        f'--proxy-pac-url=http://127.0.0.1:{pac_port}/proxy.pac', '--disable-quic',
         '--disable-external-intent-requests', '--no-first-run', WEB_URL])
 
 
@@ -171,7 +187,7 @@ def main():
         print('init --from-state PATH    关闭原虚拟机后创建独立副本')
         print('reuse-vm --from-state PATH  复用已有虚拟机')
         print('serve                    启动虚拟机、VPN 及本地分流入口')
-        print('ui / settings            打开主界面：VPN 启停、状态和连接设置')
+        print('ui / settings            打开主界面：VPN 启停、重置、状态和连接设置')
         print('settings --show          在终端查看设置；也支持 --mode / --domain / --fallback')
         print('import-ssh [AISC AISC-CPU] 导入来宾的指定 SSH 配置及密钥到私有目录')
         print('ssh-setup [--install]     生成 SSH 配置；--existing-host IP 匹配目标及其已有别名')
@@ -248,11 +264,10 @@ def main():
         return 0
     if command == 'serve':
         return serve(arguments)
-    if command in ('browser', 'proxy', 'smart-proxy') and '--port' not in arguments:
-        arguments += ['--port', str(PROXY_PORT if command == 'smart-proxy' else 0)]
-    if command == 'smart-proxy' and '--pac-port' not in arguments: arguments += ['--pac-port', str(PAC_PORT)]
+    if command in ('browser', 'proxy') and '--port' not in arguments and not any(a.startswith('--port=') for a in arguments):
+        arguments += ['--port', '0']
     sys.argv = [sys.argv[0], command, *arguments]
-    return app.main()
+    return app.main(refresh_uplink=True, proxy_defaults=(PROXY_PORT, PAC_PORT))
 
 
 if __name__ == '__main__':

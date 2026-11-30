@@ -268,5 +268,64 @@ class GuestGateTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt): app.serve(SimpleNamespace(port=0))
             self.assertIsNone(routing.server_endpoint(state))
 
+    def test_managed_server_resets_after_losing_ssh_without_restarting_vm_or_listener(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, 'STATE', Path(tmp)):
+            state = Path(tmp)
+            stop, reset = threading.Event(), threading.Event()
+            before, after = Mock(), Mock()
+            for guest in (before, after): guest.get_transport().is_active.return_value = True
+            launcher = Mock()
+            launcher.poll.return_value = None
+            results = []
+            def reset_status(error=''):
+                results.append(error)
+                reset.clear()
+            args = SimpleNamespace(port=0, stop_event=stop, reset_event=reset, reset_status=reset_status)
+            ready_ports = []
+            step = 0
+            def run_reset(guest, probe, event):
+                self.assertIs(guest, after)
+                self.assertIs(event, stop)
+                self.assertIsNone(routing.server_endpoint(state))
+                execute.assert_called_once_with('sudo must-vpn start')
+                before.close.assert_called_once_with()
+                out = after.exec_command.return_value[1]
+                out.channel.recv_exit_status.return_value = 0
+                original(guest, probe, event)
+            def wait(_):
+                nonlocal step
+                step += 1
+                endpoint = routing.server_endpoint(state)
+                if step == 1:
+                    self.assertIsNotNone(endpoint)
+                    ready_ports.append(endpoint[1])
+                    before.get_transport().is_active.return_value = False
+                elif step in (2, 3):
+                    self.assertIsNone(endpoint)
+                    execute.assert_called_once_with('sudo must-vpn start')
+                    reset.set()
+                else:
+                    self.assertEqual(endpoint, ('127.0.0.1', ready_ports[0]))
+                    stop.set()
+
+            original = app.reset_guest_vpn
+            after.exec_command.return_value = (None, Mock(), None)
+            with patch.object(app, 'vm_probe', return_value='10.100.16.13'), patch.object(app, 'protect_state'), \
+                 patch.object(app, 'vm_running', side_effect=[False, True, True]), \
+                 patch.object(app, 'start_helper', return_value=launcher) as launch, patch.object(app, 'wait_for_guest'), \
+                 patch.object(app, 'guest_check', return_value=True), patch.object(app, 'vpn_ready', return_value=True), \
+                 patch.object(app, 'exec_guest', return_value=0) as execute, \
+                 patch.object(app, 'connect_guest', side_effect=[before, OSError('SSH fixture'), after]), \
+                 patch.object(app, 'guest_route_ready', return_value=True), \
+                 patch.object(app, 'reset_guest_vpn', side_effect=run_reset), \
+                 patch.object(reset, 'wait', side_effect=wait), redirect_stdout(io.StringIO()):
+                with self.assertRaises(app.ServiceStopped): app.serve(args)
+            self.assertEqual(results, ['', 'VPN 重置失败，可再次重试。SSH fixture', ''])
+            self.assertIn('sudo -n must-vpn stop && sudo -n must-vpn start', after.exec_command.call_args.args[0])
+            launch.assert_called_once_with('run', 'terminal-vm.log')
+            self.assertEqual([call.args[0] for call in execute.call_args_list],
+                             ['sudo must-vpn start', 'sudo systemctl poweroff --no-block'])
+            self.assertIsNone(routing.server_endpoint(state))
+
 
 if __name__ == '__main__': unittest.main()

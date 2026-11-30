@@ -22,7 +22,7 @@ class ControlTests(unittest.TestCase):
     def test_one_worker_repeated_start_stop_and_restart_with_new_policy(self):
         started, restarted = threading.Event(), threading.Event()
         policies = []
-        def runner(stop):
+        def runner(stop, *_):
             policies.append(routing.Policy.load(self.state).data['traffic_mode'])
             (started if len(policies) == 1 else restarted).set()
             if not stop.wait(5): raise AssertionError('worker was not stopped')
@@ -45,7 +45,7 @@ class ControlTests(unittest.TestCase):
             if controller.thread: controller.thread.join(3)
 
     def test_failure_visible_and_retry_available(self):
-        def fail(_): raise ValueError('adapter unavailable')
+        def fail(*_): raise ValueError('adapter unavailable')
         controller = router_control.Controller(self.state, fail)
         controller.start()
         with controller.lock: thread = controller.thread
@@ -53,6 +53,38 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(controller.status()['phase'], 'error')
         self.assertEqual(controller.status()['error'], 'adapter unavailable')
         self.assertFalse(controller.active())
+
+    def test_reset_is_available_offline_without_requesting_stop(self):
+        initialized = threading.Event()
+        release_reset = threading.Event()
+        def runner(stop, reset, status):
+            status()
+            initialized.set()
+            if not reset.wait(2) or not release_reset.wait(2):
+                raise AssertionError('reset was not requested and released')
+            status('reset fixture error')
+            stop.wait(3)
+        controller = router_control.Controller(self.state, runner)
+        with patch.object(app, 'vm_running', return_value=True):
+            with self.assertRaises(ValueError): controller.reset()
+            controller.start()
+            thread = controller.thread
+            try:
+                self.assertTrue(initialized.wait(2))
+                self.assertEqual(controller.status()['phase'], 'offline')
+                self.assertTrue(controller.status()['can_reset'])
+                for _ in range(2):
+                    status = controller.reset()
+                    self.assertEqual(status['phase'], 'resetting')
+                    self.assertFalse(status['can_reset'])
+                self.assertFalse(controller.stop_event.is_set())
+                self.assertIs(controller.thread, thread)
+                with self.assertRaises(ValueError): controller.stop(restart=True)
+            finally:
+                release_reset.set()
+                controller.stop()
+                thread.join(3)
+            self.assertEqual(controller.status()['phase'], 'stopped')
 
     def test_cancel_during_boot_waits_for_guest_then_shuts_down_without_vpn_login(self):
         event = threading.Event()

@@ -1,4 +1,4 @@
-# MUST VPN Router 0.3.4（独立预览版）
+# MUST VPN Router 0.3.5（独立预览版）
 
 在 Windows 或 Linux 的普通终端使用本机 OpenSSH，经独立虚拟机的学校 VPN 访问 AISC。
 这是独立产品：安装 Router 不会升级、卸载或覆盖 MUST VPN VM。
@@ -10,10 +10,11 @@
 | Windows 数据目录（用户目录下） | `.must-vpn-router` | `.must-vpn-vm` |
 | Linux 程序目录 | `/opt/must-router` | `/opt/must-vm` |
 | Linux 数据目录 | `~/.local/share/MUST-VPN-Router` | `~/.local/share/MUST-VPN-VM` |
-| VPN / 分流 SOCKS / PAC 端口 | 1189 / 1188 / 18765 | 1089 / 1088 / 8765 |
+| VPN / 分流 SOCKS / PAC 首选端口 | 1189 / 1188 / 18765 | 1089 / 1088 / 8765 |
 
 Router 使用单独的 MSI UpgradeCode、组件身份、DEB 包名和浏览器配置目录。
 `MUST_ROUTER_HOME` 或 `--home PATH` 可选择 Router 数据目录。所有入口只监听本机回环地址。
+首选端口被占用或预留时，Router 自动使用系统分配的可用端口。启动时也会读取所选物理网卡的当前 IPv4 地址。
 GNOME 的普通浏览器接入是可选功能，开启后由 Router 在转发期间管理桌面的 PAC 设置。
 
 ## 复用已有 Linux 虚拟机
@@ -74,7 +75,8 @@ Include 定义导入的别名，并在 OpenSSH 的 final 阶段匹配配置的�
 SCP/SFTP 使用相同别名，例如 `sftp AISC`。
 
 后续双击桌面 **MUST VPN Router**，在主界面点击“启动 VPN”，等就绪后在普通终端连接。
-同一窗口提供 VPN 状态、停止、代理模式及回退设置。关闭窗口后 VPN 继续在后台运行，再次打开会回到同一个控制台。
+关闭窗口后 VPN 继续在后台运行，再次打开会回到同一个控制台。
+VPN 掉线且虚拟机仍在运行时，点击“重置 VPN”即可重启来宾内的学校 VPN 服务，保留虚拟机和本地代理入口。已有 VPN 连接可能中断，学校会话过期时会打开扫码登录窗口。
 “停止 VPN”关闭转发入口并正常关闭由它启动的虚拟机；启动中取消会先等待虚拟机能够正常关机。
 仍可运行 `must-router serve` 使用终端方式。
 Ctrl+C 正常停止服务器，并关闭由它启动的虚拟机；单独运行的 VM 不会因此被关闭。
@@ -83,7 +85,7 @@ Ctrl+C 正常停止服务器，并关闭由它启动的虚拟机；单独运行�
 ## 设置
 
 Windows 桌面和 Linux 应用菜单都只提供 **MUST VPN Router** 一个入口。也可以运行 `must-router ui`；`must-router settings` 打开相同主界面。
-本机窗口提供 VPN 启停、实时状态、转发范围和“打开 AISC 网页”入口。
+本机窗口提供 VPN 启停、重置、实时状态、转发范围和“打开 AISC 网页”入口。
 打开主界面不会自动启动虚拟机。保存后，下次启动使用新规则；正在运行时可点击“重启并应用”。
 使用 Web 代理时，变更后还需重新打开分流浏览器以刷新 PAC。
 VPN 停止后关闭窗口，界面后台服务在两分钟内自动退出。界面只监听随机本机端口，带随机访问凭证，不对局域网开放。
@@ -122,8 +124,8 @@ SSH 默认识别 22 端口；`--ssh-port 22 --ssh-port 2222` 可替换 SSH 端�
 must-router web
 ```
 
-此命令打开独立的 Edge/Chrome/Chromium 配置目录并访问 AISC 登录页。
-其他浏览器若支持 PAC，可手动使用 `http://127.0.0.1:18765/proxy.pac`。
+VPN 就绪后，此命令读取实际 PAC 端口，打开独立的 Edge/Chrome/Chromium 配置目录并访问 AISC 登录页。
+其他浏览器若支持 PAC，可手动使用启动日志显示的地址，通常为 `http://127.0.0.1:18765/proxy.pac`。
 GNOME 下可从主界面为使用桌面代理设置的浏览器启用 PAC。
 
 正常学校流量从宿主网络发出。为了判断失败并回退，学校请求会先进入本机分流器；
@@ -134,8 +136,8 @@ TLS 握手，HTTP 80 端口用单独的 HEAD 请求检查协议响应。探测�
 
 回退前同时检查进程锁、12 秒内心跳及来宾 VPN 路由；服务器关闭、崩溃或未就绪时不尝试回退。
 如果只需要学校普通网站完全绕过本地分流器，可选择 `domains` 模式。
-独立分流器 `must-router smart-proxy --browser` 也能在服务器未开启时运行，但不能与
-`serve` 占用同一个 1188 / 18765 端口。
+独立分流器 `must-router smart-proxy --browser` 也能在服务器未开启时运行。
+手动指定端口时，请为各进程指定不同的端口。
 
 ## 移除本机 SSH 集成
 

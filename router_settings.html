@@ -13,7 +13,13 @@
 <section class="card" aria-label="VPN 控制">
 <div class="service-heading"><span id="service-dot" class="service-dot" aria-hidden="true"></span><h2 id="service-title">正在读取 VPN 状态…</h2></div>
 <p class="hint" id="service-message">打开此窗口不会自动启动虚拟机。</p><p id="service-error" role="alert"></p>
-<div class="controls"><button id="start" type="button" class="primary" disabled>启动 VPN</button><button id="stop" type="button" disabled>停止 VPN</button><button id="restart" type="button" class="hidden">重启并应用</button><button id="web" type="button" disabled>打开 AISC 网页</button></div>
+<div class="controls">
+  <button id="start" type="button" class="primary" disabled>启动 VPN</button>
+  <button id="reset" type="button" title="重启虚拟机内的 VPN 服务。现有 VPN 连接可能中断。" disabled>重置 VPN</button>
+  <button id="stop" type="button" disabled>停止 VPN</button>
+  <button id="restart" type="button" class="hidden" disabled>重启并应用</button>
+  <button id="web" type="button" disabled>打开 AISC 网页</button>
+</div>
 <div class="connection-row"><code>ssh aisc</code><code>aisc.must.edu.mo</code></div>
 <p class="hint">关闭此窗口后，已启动的 VPN 继续在后台转发。</p>
 </section>
@@ -42,17 +48,25 @@ $('settings').addEventListener('input',()=>{if(loaded)message('有未保存的�
 $('settings').addEventListener('submit',async event=>{event.preventDefault();if(!loaded||busy)return;busy=true;$('save').disabled=true;try{const parts=$('ports').value.split(/[,，\s]+/).filter(Boolean);if(!parts.every(p=>/^\d+$/.test(p)))throw new Error('SSH 端口应填写整数，多个端口用逗号分隔。');const data=await api('settings',{traffic_mode:mode(),proxy_domains:$('domains').value.split(/[\n,，]+/).map(s=>s.trim()).filter(Boolean),fallback:$('fallback').checked,desktop_web:$('desktop-web').checked,direct_timeout:Number($('timeout').value),ssh_ports:parts.map(Number)});message(data.message,'success');}catch(e){message(e.message,'error');}finally{busy=false;$('save').disabled=false;refreshStatus();}});
 $('reload').addEventListener('click',()=>{if(!busy)load();});
 function showStatus(s){
-const phases={stopped:'VPN 已停止',starting:'正在启动 VPN…',ready:'VPN 已就绪',stopping:'正在停止 VPN…',error:'VPN 启动失败'};
+const phases={stopped:'VPN 已停止',starting:'正在启动 VPN…',ready:'VPN 已就绪',offline:'VPN 连接已断开',resetting:'正在重置 VPN…',stopping:'正在停止 VPN…',error:'VPN 运行出错'};
+const hints={
+  starting:'正在连接虚拟机中的学校 VPN。如需认证，登录窗口会自动打开。',
+  ready:'VPN 隧道已连接，转发范围由下方设置决定。',
+  offline:'虚拟机仍在运行。点击“重置 VPN”恢复连接。',
+  resetting:'正在重启虚拟机内的 VPN 服务。如有扫码窗口，请完成登录。',
+  stopping:'正在安全停止服务并关闭由 Router 启动的虚拟机；启动中取消会先等待虚拟机可关机。',
+};
 $('status').textContent=phases[s.phase]||s.phase;$('service-title').textContent=phases[s.phase]||s.phase;
-$('status').classList.toggle('on',s.ready);$('service-dot').className='service-dot'+(s.ready?' on':['starting','stopping'].includes(s.phase)?' pending':'');
+$('status').classList.toggle('on',s.ready);$('service-dot').className='service-dot'+(s.ready?' on':['starting','resetting','stopping'].includes(s.phase)?' pending':'');
 $('service-error').textContent=s.error||controlError;
-$('service-message').textContent=s.phase==='starting'?'正在连接虚拟机中的学校 VPN。如需认证，登录窗口会自动打开。':s.phase==='stopping'?'正在安全停止服务并关闭由 Router 启动的虚拟机；启动中取消会先等待虚拟机可关机。':s.ready?'VPN 隧道已连接，转发范围由下方设置决定。':s.vm_running?'VPN 转发已停止，单独启动的虚拟机仍在运行。':'启动 VPN 后开始转发选中的流量。';
+$('service-message').textContent=hints[s.phase]||(s.vm_running?'VPN 转发已停止，虚拟机仍在运行。':'启动 VPN 后开始转发选中的流量。');
 $('web').disabled=!s.ready||!s.web_enabled;
 $('start').disabled=actionBusy||s.managed||s.ready;$('stop').disabled=actionBusy||!s.managed||s.phase==='stopping';
-$('restart').classList.toggle('hidden',!s.restart_required);$('restart').disabled=actionBusy||s.phase==='stopping';
+$('reset').disabled=actionBusy||!s.can_reset;
+$('restart').classList.toggle('hidden',!s.restart_required);$('restart').disabled=actionBusy||['resetting','stopping'].includes(s.phase);
 }
 async function refreshStatus(){try{showStatus(await api('status'));}catch(e){$('service-title').textContent='控制台连接中断';$('service-error').textContent=e.message;}}
-for(const action of ['start','stop','restart'])$(action).addEventListener('click',async()=>{if(actionBusy)return;actionBusy=true;controlError='';try{showStatus(await api(action,{}));}catch(e){controlError=e.message;$('service-error').textContent=e.message;}finally{actionBusy=false;await refreshStatus();}});
+for(const action of ['start','stop','restart','reset'])$(action).addEventListener('click',async()=>{if(actionBusy)return;actionBusy=true;controlError='';try{showStatus(await api(action,{}));}catch(e){controlError=e.message;$('service-error').textContent=e.message;}finally{actionBusy=false;await refreshStatus();}});
 $('web').addEventListener('click',async()=>{try{await api('web',{});}catch(e){$('service-error').textContent=e.message;}});
 setInterval(refreshStatus,2000);
 load();refreshStatus();

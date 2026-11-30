@@ -91,11 +91,14 @@ def make_server(state, html, save_policy, controller=None, open_web=None):
                 if controller is not None and controller.active():
                     self.response(409, {'error':'VPN 正在运行，请先停止 VPN，或直接关闭窗口让 VPN 在后台继续运行。'}); return
                 self.response(200, {'ok':True}); self.server.stopping.set(); return
-            if self.path in (prefix + 'api/start', prefix + 'api/stop', prefix + 'api/restart') and controller is not None:
+            action = self.path.removeprefix(prefix + 'api/')
+            if action in ('start', 'stop', 'restart', 'reset') and controller is not None:
                 try:
                     # Only fixed actions are accepted. No shell commands or paths
                     # can be supplied by the control page.
-                    result = controller.start() if self.path.endswith('/start') else controller.stop(self.path.endswith('/restart'))
+                    if action == 'start': result = controller.start()
+                    elif action == 'reset': result = controller.reset()
+                    else: result = controller.stop(action == 'restart')
                     self.response(200, result)
                 except (ValueError, OSError) as error: self.response(400, {'error':str(error)})
                 self.close_connection = True
